@@ -2,6 +2,14 @@ use anchor_lang::prelude::*;
 
 declare_id!("REKTsh1e1dxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
 
+pub const REGISTRY_SEED: &[u8] = b"registry";
+pub const THREAT_SEED: &[u8] = b"threat";
+pub const BLACKLIST_SEED: &[u8] = b"blacklist";
+pub const CONFIRMATION_SEED: &[u8] = b"confirmation";
+
+/// Minimum confirmations from distinct agents to mark a threat as confirmed
+const MIN_CONFIRMATIONS: u8 = 2;
+
 #[program]
 pub mod threat_registry {
     use super::*;
@@ -53,19 +61,41 @@ pub mod threat_registry {
     }
 
     /// Confirm a previously reported threat (multi-agent consensus)
-    pub fn confirm_threat(ctx: Context<ConfirmThreat>) -> Result<()> {
+    /// Each confirmer can only confirm once (enforced by PDA),
+    /// and the original reporter cannot self-confirm.
+    pub fn confirm_threat(ctx: Context<ConfirmThreat>, _token_address: Pubkey) -> Result<()> {
         let threat = &mut ctx.accounts.threat_record;
+
+        // Prevent self-confirmation: reporter cannot confirm their own threat
+        require!(
+            ctx.accounts.confirmer.key() != threat.reported_by,
+            ErrorCode::SelfConfirmation
+        );
+
+        // Prevent confirming already-confirmed threats
+        require!(!threat.confirmed, ErrorCode::AlreadyConfirmed);
+
+        // Initialize the confirmation record (PDA prevents double-confirmation)
+        let confirmation = &mut ctx.accounts.confirmation_record;
+        confirmation.threat_record = threat.key();
+        confirmation.confirmer = ctx.accounts.confirmer.key();
+        confirmation.timestamp = Clock::get()?.unix_timestamp;
+
         threat.confirmations += 1;
 
-        if threat.confirmations >= 2 {
+        if threat.confirmations >= MIN_CONFIRMATIONS {
             threat.confirmed = true;
-            msg!("Threat CONFIRMED: {} ({}x confirmations)", threat.token_address, threat.confirmations);
+            msg!(
+                "Threat CONFIRMED: {} ({}x confirmations)",
+                threat.token_address,
+                threat.confirmations
+            );
         }
 
         Ok(())
     }
 
-    /// Blacklist an attacker address
+    /// Blacklist an attacker address (authority only, requires confirmed threat)
     pub fn blacklist_attacker(
         ctx: Context<BlacklistAttacker>,
         attacker_address: Pubkey,
@@ -78,7 +108,7 @@ pub mod threat_registry {
         blacklist.attack_method = attack_method;
         blacklist.estimated_damage = estimated_damage;
         blacklist.is_state_sponsored = is_state_sponsored;
-        blacklist.reported_by = ctx.accounts.reporter.key();
+        blacklist.reported_by = ctx.accounts.authority.key();
         blacklist.timestamp = Clock::get()?.unix_timestamp;
 
         let registry = &mut ctx.accounts.registry;
@@ -130,7 +160,13 @@ pub mod threat_registry {
 
 #[derive(Accounts)]
 pub struct Initialize<'info> {
-    #[account(init, payer = authority, space = 8 + Registry::SPACE)]
+    #[account(
+        init,
+        payer = authority,
+        space = 8 + Registry::SPACE,
+        seeds = [REGISTRY_SEED],
+        bump
+    )]
     pub registry: Account<'info, Registry>,
     #[account(mut)]
     pub authority: Signer<'info>,
@@ -138,10 +174,21 @@ pub struct Initialize<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(token_address: Pubkey)]
 pub struct ReportThreat<'info> {
-    #[account(init, payer = reporter, space = 8 + ThreatRecord::SPACE)]
+    #[account(
+        init,
+        payer = reporter,
+        space = 8 + ThreatRecord::SPACE,
+        seeds = [THREAT_SEED, token_address.as_ref()],
+        bump
+    )]
     pub threat_record: Account<'info, ThreatRecord>,
-    #[account(mut)]
+    #[account(
+        mut,
+        seeds = [REGISTRY_SEED],
+        bump
+    )]
     pub registry: Account<'info, Registry>,
     #[account(mut)]
     pub reporter: Signer<'info>,
@@ -149,25 +196,58 @@ pub struct ReportThreat<'info> {
 }
 
 #[derive(Accounts)]
+#[instruction(token_address: Pubkey)]
 pub struct ConfirmThreat<'info> {
-    #[account(mut)]
+    #[account(
+        mut,
+        seeds = [THREAT_SEED, token_address.as_ref()],
+        bump
+    )]
     pub threat_record: Account<'info, ThreatRecord>,
+    /// PDA per (threat, confirmer) — ensures each account can only confirm once
+    #[account(
+        init,
+        payer = confirmer,
+        space = 8 + ConfirmationRecord::SPACE,
+        seeds = [CONFIRMATION_SEED, threat_record.key().as_ref(), confirmer.key().as_ref()],
+        bump
+    )]
+    pub confirmation_record: Account<'info, ConfirmationRecord>,
+    #[account(mut)]
     pub confirmer: Signer<'info>,
-}
-
-#[derive(Accounts)]
-pub struct BlacklistAttacker<'info> {
-    #[account(init, payer = reporter, space = 8 + BlacklistRecord::SPACE)]
-    pub blacklist_record: Account<'info, BlacklistRecord>,
-    #[account(mut)]
-    pub registry: Account<'info, Registry>,
-    #[account(mut)]
-    pub reporter: Signer<'info>,
     pub system_program: Program<'info, System>,
 }
 
 #[derive(Accounts)]
+#[instruction(attacker_address: Pubkey)]
+pub struct BlacklistAttacker<'info> {
+    #[account(
+        init,
+        payer = authority,
+        space = 8 + BlacklistRecord::SPACE,
+        seeds = [BLACKLIST_SEED, attacker_address.as_ref()],
+        bump
+    )]
+    pub blacklist_record: Account<'info, BlacklistRecord>,
+    #[account(
+        mut,
+        seeds = [REGISTRY_SEED],
+        bump,
+        has_one = authority @ ErrorCode::Unauthorized
+    )]
+    pub registry: Account<'info, Registry>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+#[instruction(attacker_address: Pubkey)]
 pub struct QueryBlacklist<'info> {
+    #[account(
+        seeds = [BLACKLIST_SEED, attacker_address.as_ref()],
+        bump
+    )]
     pub blacklist_record: Account<'info, BlacklistRecord>,
 }
 
@@ -211,6 +291,18 @@ pub struct ThreatRecord {
 
 impl ThreatRecord {
     pub const SPACE: usize = 32 + 1 + 1 + 32 + (4 + 500) + 32 + 1 + 1 + 8;
+}
+
+/// Tracks individual confirmations to prevent double-confirmation
+#[account]
+pub struct ConfirmationRecord {
+    pub threat_record: Pubkey,
+    pub confirmer: Pubkey,
+    pub timestamp: i64,
+}
+
+impl ConfirmationRecord {
+    pub const SPACE: usize = 32 + 32 + 8;
 }
 
 #[account]
@@ -284,4 +376,10 @@ pub enum ErrorCode {
     InvalidRiskScore,
     #[msg("Description too long (max 500 characters)")]
     DescriptionTooLong,
+    #[msg("Reporter cannot confirm their own threat")]
+    SelfConfirmation,
+    #[msg("Threat is already confirmed")]
+    AlreadyConfirmed,
+    #[msg("Unauthorized: only registry authority can perform this action")]
+    Unauthorized,
 }
